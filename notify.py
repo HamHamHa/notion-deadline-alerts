@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""
+Notion deadline alerts.
+
+Reads the "Weekly To-Do" Notion database (one page per day: Monday ... Friday,
+and "Weekends" with "Saturday" / "Sunday" sections). Any UNCHECKED to-do whose
+text contains a time like "[9:00 PM]" and is due within the next hour triggers
+one push notification via ntfy.sh. Each item is only notified once.
+
+Environment variables (set as GitHub Actions secrets):
+  NOTION_TOKEN        Notion internal integration secret
+  NOTION_DATABASE_ID  ID of the "Weekly To-Do" database
+  NTFY_TOPIC          your private ntfy topic name
+Optional:
+  LEAD_MINUTES        how early to alert (default 60)
+  TIMEZONE            default America/Chicago
+  TEST_MODE           "true" -> always send a test notification
+"""
+
+import hashlib
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+NOTION_VERSION = "2022-06-28"
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+TIME_RE = re.compile(r"\[\s*(\d{1,2}):(\d{2})\s*([AaPp][Mm])\s*\]")
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+# ---------------------------------------------------------------- Notion API
+def notion(method, path, body=None):
+    token = os.environ["NOTION_TOKEN"]
+    req = urllib.request.Request(
+        "https://api.notion.com/v1" + path,
+        method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Notion-Version": NOTION_VERSION,
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"Notion API error {e.code} on {path}: {e.read().decode()[:300]}")
+
+
+def day_pages(database_id):
+    """Return {"Monday": page_id, ..., "Weekends": page_id}."""
+    pages, cursor = {}, None
+    while True:
+        body = {"page_size": 100}
+        if cursor:
+            body["start_cursor"] = cursor
+        res = notion("POST", f"/databases/{database_id}/query", body)
+        for p in res["results"]:
+            for prop in p["properties"].values():
+                if prop["type"] == "title":
+                    name = "".join(t["plain_text"] for t in prop["title"]).strip()
+                    pages[name] = p["id"]
+        if not res.get("has_more"):
+            return pages
+        cursor = res["next_cursor"]
+
+
+def children(block_id):
+    out, cursor = [], None
+    while True:
+        q = f"?page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
+        res = notion("GET", f"/blocks/{block_id}/children{q}")
+        out += res["results"]
+        if not res.get("has_more"):
+            return out
+        cursor = res["next_cursor"]
+
+
+def plain(block):
+    data = block.get(block["type"], {})
+    return "".join(t.get("plain_text", "") for t in data.get("rich_text", [])).strip()
+
+
+# ------------------------------------------------------------ to-do parsing
+def collect_todos(blocks, get_children, section=None, parent=None, parent_checked=False):
+    """Yield (section, display_name, time_tuple_or_None, checked) for every to-do.
+
+    `section` tracks "Saturday"/"Sunday" headers on the Weekends page.
+    Sub-items are named "<parent>: <item>" and count as checked if the parent is.
+    """
+    out = []
+    for b in blocks:
+        text = plain(b)
+        if b["type"] != "to_do":
+            # A plain line that is just "Saturday"/"Sunday" starts a section.
+            if text in ("Saturday", "Sunday"):
+                section = text
+            continue
+        checked = b["to_do"].get("checked", False) or parent_checked
+        m = TIME_RE.search(text)
+        t = None
+        if m:
+            h, mi, ap = int(m.group(1)), int(m.group(2)), m.group(3).upper()
+            h = h % 12 + (12 if ap == "PM" else 0)
+            t = (h, mi)
+        name = TIME_RE.sub("", text).strip(" -—:")
+        if parent:
+            name = f"{parent}: {name}"
+        out.append((section, name, t, checked))
+        if b.get("has_children"):
+            out += collect_todos(get_children(b["id"]), get_children, section,
+                                 parent=TIME_RE.sub("", text).strip(" -—:") if not parent else parent,
+                                 parent_checked=checked)
+    return out
+
+
+def due_items(pages, now, lead, get_children):
+    """Unchecked timed items due in (now, now+lead]."""
+    found = []
+    # Today, plus tomorrow for items just after midnight.
+    for offset in (0, 1):
+        day = (now + timedelta(days=offset)).date()
+        wd = WEEKDAYS[day.weekday()]
+        page_name, section = (wd, None) if wd not in ("Saturday", "Sunday") else ("Weekends", wd)
+        page_id = pages.get(page_name)
+        if not page_id:
+            continue
+        for sec, name, t, checked in collect_todos(get_children(page_id), get_children):
+            if checked or t is None:
+                continue
+            if section and sec != section:
+                continue
+            due = datetime(day.year, day.month, day.day, t[0], t[1], tzinfo=now.tzinfo)
+            if now < due <= now + lead:
+                found.append((due, name, page_name))
+    return sorted(found)
+
+
+# --------------------------------------------------------------- state/ntfy
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"sent": {}}
+
+
+def save_state(state, now):
+    cutoff = (now - timedelta(days=3)).isoformat()
+    state["sent"] = {k: v for k, v in state["sent"].items() if v >= cutoff}
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+
+
+def key(due, name, page):
+    # Hashed so the (public) repo never contains assignment names.
+    return hashlib.sha256(f"{due.isoformat()}|{page}|{name}".encode()).hexdigest()[:16]
+
+
+def push(title, message, tags="alarm_clock", priority="high"):
+    topic = os.environ["NTFY_TOPIC"]
+    req = urllib.request.Request(
+        f"https://ntfy.sh/{topic}",
+        method="POST",
+        data=message.encode("utf-8"),
+        headers={"Title": title, "Tags": tags, "Priority": priority},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        r.read()
+
+
+def fmt(due):
+    return due.strftime("%I:%M %p").lstrip("0")
+
+
+# --------------------------------------------------------------------- main
+def main():
+    tz = ZoneInfo(os.environ.get("TIMEZONE", "America/Chicago"))
+    now = datetime.now(tz)
+    lead = timedelta(minutes=int(os.environ.get("LEAD_MINUTES", "60")))
+    test = os.environ.get("TEST_MODE", "").lower() == "true"
+
+    pages = day_pages(os.environ["NOTION_DATABASE_ID"])
+    items = due_items(pages, now, lead, children)
+
+    if test:
+        upcoming = due_items(pages, now, timedelta(hours=24), children)
+        lines = [f"• {fmt(d)} — {n}" for d, n, _ in upcoming[:8]] or ["(none in the next 24h)"]
+        push("Test: Notion deadline alerts work",
+             f"Found {len(pages)} day pages. Unchecked deadlines in the next 24h:\n" + "\n".join(lines),
+             tags="white_check_mark", priority="default")
+        print(f"Test notification sent ({len(upcoming)} upcoming items).")
+        return
+
+    state = load_state()
+    new = [(d, n, p) for d, n, p in items if key(d, n, p) not in state["sent"]]
+    if new:
+        body = "\n".join(f"• {fmt(d)} — {n}" for d, n, _ in new) + "\nFinish it now!"
+        push(f"1 hour left: {len(new)} unchecked", body)
+        for d, n, p in new:
+            state["sent"][key(d, n, p)] = now.isoformat()
+    save_state(state, now)
+    print(f"{now:%Y-%m-%d %H:%M} checked; {len(items)} due within lead time, {len(new)} notified.")
+
+
+if __name__ == "__main__":
+    main()
