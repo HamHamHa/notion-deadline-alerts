@@ -4,15 +4,17 @@ Notion deadline alerts.
 
 Reads the "Weekly To-Do" Notion database (one page per day: Monday ... Friday,
 and "Weekends" with "Saturday" / "Sunday" sections). Any UNCHECKED to-do whose
-text contains a time like "[9:00 PM]" and is due within the next hour triggers
-one push notification via ntfy.sh. Each item is only notified once.
+text contains a time like "[9:00 PM]" triggers
+push notifications via ntfy.sh at each alert point (default 2 h and 1 h before),
+plus a daily summary at 6 PM. Each alert is sent only once per item.
 
 Environment variables (set as GitHub Actions secrets):
   NOTION_TOKEN        Notion internal integration secret
   NOTION_DATABASE_ID  ID of the "Weekly To-Do" database
   NTFY_TOPIC          your private ntfy topic name
 Optional:
-  LEAD_MINUTES        how early to alert (default 60)
+  ALERT_MINUTES       alert points before a deadline, in minutes (default "120,60")
+  DAILY_TIME          daily summary of today's unchecked deadlines (default "18:00")
   TIMEZONE            default America/Chicago
   TEST_MODE           "true" -> always send a test notification
 """
@@ -158,9 +160,9 @@ def save_state(state, now):
         json.dump(state, f, indent=1, sort_keys=True)
 
 
-def key(due, name, page):
+def key(due, name, page, tag=""):
     # Hashed so the (public) repo never contains assignment names.
-    return hashlib.sha256(f"{due.isoformat()}|{page}|{name}".encode()).hexdigest()[:16]
+    return hashlib.sha256(f"{tag}|{due.isoformat()}|{page}|{name}".encode()).hexdigest()[:16]
 
 
 def push(title, message, tags="alarm_clock", priority="high"):
@@ -180,33 +182,73 @@ def fmt(due):
 
 
 # --------------------------------------------------------------------- main
+def left_label(mins):
+    if mins % 60 == 0:
+        h = mins // 60
+        return f"{h} hour{'s' if h != 1 else ''}"
+    return f"{mins} min"
+
+
+def lines(items):
+    return "\n".join(f"• {fmt(d)} — {n}" for d, n, _ in items)
+
+
 def main():
     tz = ZoneInfo(os.environ.get("TIMEZONE", "America/Chicago"))
     now = datetime.now(tz)
-    lead = timedelta(minutes=int(os.environ.get("LEAD_MINUTES", "60")))
+    # Alert points before each deadline, largest first (minutes).
+    alerts = sorted({int(x) for x in os.environ.get("ALERT_MINUTES", "120,60").split(",")}, reverse=True)
+    daily_h, daily_m = (int(x) for x in os.environ.get("DAILY_TIME", "18:00").split(":"))
     test = os.environ.get("TEST_MODE", "").lower() == "true"
 
     pages = day_pages(os.environ["NOTION_DATABASE_ID"])
-    items = due_items(pages, now, lead, children)
 
     if test:
         upcoming = due_items(pages, now, timedelta(hours=24), children)
-        lines = [f"• {fmt(d)} — {n}" for d, n, _ in upcoming[:8]] or ["(none in the next 24h)"]
+        body = lines(upcoming[:8]) or "(none in the next 24h)"
         push("Test: Notion deadline alerts work",
-             f"Found {len(pages)} day pages. Unchecked deadlines in the next 24h:\n" + "\n".join(lines),
+             f"Found {len(pages)} day pages. Unchecked deadlines in the next 24h:\n" + body,
              tags="white_check_mark", priority="default")
         print(f"Test notification sent ({len(upcoming)} upcoming items).")
         return
 
     state = load_state()
-    new = [(d, n, p) for d, n, p in items if key(d, n, p) not in state["sent"]]
-    if new:
-        body = "\n".join(f"• {fmt(d)} — {n}" for d, n, _ in new) + "\nFinish it now!"
-        push(f"1 hour left: {len(new)} unchecked", body)
-        for d, n, p in new:
-            state["sent"][key(d, n, p)] = now.isoformat()
+    items = due_items(pages, now, timedelta(minutes=alerts[0]), children)
+
+    # 1) Before-deadline alerts (e.g. 2 hours and 1 hour). Each fires once per item.
+    #    If an item is already inside a smaller window, only the smallest one is sent.
+    groups = {}
+    for d, n, p in items:
+        mins_left = (d - now).total_seconds() / 60
+        due_points = [a for a in alerts if mins_left <= a]          # windows we're inside
+        pending = [a for a in due_points if key(d, n, p, f"a{a}") not in state["sent"]]
+        if not pending:
+            continue
+        smallest = min(due_points)
+        if smallest in pending:
+            groups.setdefault(smallest, []).append((d, n, p))
+        for a in due_points:                                         # don't send larger ones late
+            state["sent"][key(d, n, p, f"a{a}")] = now.isoformat()
+    for a in sorted(groups, reverse=True):
+        g = groups[a]
+        push(f"{left_label(a)} left: {len(g)} unchecked", lines(g))
+
+    # 2) Daily summary at DAILY_TIME: today's remaining unchecked deadlines.
+    daily_at = now.replace(hour=daily_h, minute=daily_m, second=0, microsecond=0)
+    daily_key = f"daily-{now.date().isoformat()}"
+    daily_sent = 0
+    if daily_at <= now < daily_at + timedelta(hours=3) and daily_key not in state["sent"]:
+        midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        today = due_items(pages, now, midnight - now, children)
+        if today:
+            push(f"Today's unchecked deadlines ({len(today)})", lines(today),
+                 tags="clipboard", priority="default")
+            daily_sent = len(today)
+        state["sent"][daily_key] = now.isoformat()
+
     save_state(state, now)
-    print(f"{now:%Y-%m-%d %H:%M} checked; {len(items)} due within lead time, {len(new)} notified.")
+    print(f"{now:%Y-%m-%d %H:%M} checked; {sum(len(g) for g in groups.values())} alerted, "
+          f"daily summary items: {daily_sent}.")
 
 
 if __name__ == "__main__":
