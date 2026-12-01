@@ -20,6 +20,9 @@ Notifications go to every service whose secrets are set (set at least one):
 Optional:
   ALERT_MINUTES       alert points before a deadline, in minutes (default "120,60")
   DAILY_TIME          daily summary of today's unchecked deadlines (default "18:00")
+  QUIET_HOURS         no notifications in this window (default "00:00-06:00");
+                      set to "" to turn off. Alerts that fall inside it are skipped;
+                      the next run after it ends sends the most urgent one instead.
   TIMEZONE            default America/Chicago
   TEST_MODE           "true" -> always send a test notification
 """
@@ -245,6 +248,15 @@ def fmt(due):
 
 
 # --------------------------------------------------------------------- main
+def in_quiet_hours(now):
+    spec = os.environ.get("QUIET_HOURS", "00:00-06:00").strip()
+    if not spec:
+        return False
+    start, end = ((int(h), int(m)) for h, m in (x.split(":") for x in spec.split("-")))
+    t = (now.hour, now.minute)
+    return start <= t < end if start <= end else (t >= start or t < end)
+
+
 def left_label(mins):
     if mins % 60 == 0:
         h = mins // 60
@@ -273,6 +285,10 @@ def main():
              f"Found {len(pages)} day pages. Unchecked deadlines in the next 24h:\n" + body,
              tags="white_check_mark", priority="default")
         print(f"Test notification sent ({len(upcoming)} upcoming items).")
+        return
+
+    if in_quiet_hours(now):
+        print(f"{now:%Y-%m-%d %H:%M} quiet hours; nothing sent.")
         return
 
     state = load_state()
