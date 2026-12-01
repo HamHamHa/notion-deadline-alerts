@@ -5,13 +5,18 @@ Notion deadline alerts.
 Reads the "Weekly To-Do" Notion database (one page per day: Monday ... Friday,
 and "Weekends" with "Saturday" / "Sunday" sections). Any UNCHECKED to-do whose
 text contains a time like "[9:00 PM]" triggers
-push notifications via ntfy.sh at each alert point (default 2 h and 1 h before),
+push notifications at each alert point (default 2 h and 1 h before),
 plus a daily summary at 6 PM. Each alert is sent only once per item.
 
 Environment variables (set as GitHub Actions secrets):
-  NOTION_TOKEN        Notion internal integration secret
+  NOTION_TOKEN        Notion connection API token
   NOTION_DATABASE_ID  ID of the "Weekly To-Do" database
-  NTFY_TOPIC          your private ntfy topic name
+Notifications go to every service whose secrets are set (set at least one):
+  BARK_KEY                              Bark app (iPhone)
+  PUSHOVER_USER + PUSHOVER_TOKEN        Pushover app
+  TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID Telegram bot
+  DISCORD_WEBHOOK_URL                   Discord channel webhook
+  NTFY_TOPIC                            ntfy topic
 Optional:
   ALERT_MINUTES       alert points before a deadline, in minutes (default "120,60")
   DAILY_TIME          daily summary of today's unchecked deadlines (default "18:00")
@@ -25,6 +30,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -165,16 +171,74 @@ def key(due, name, page, tag=""):
     return hashlib.sha256(f"{tag}|{due.isoformat()}|{page}|{name}".encode()).hexdigest()[:16]
 
 
-def push(title, message, tags="alarm_clock", priority="high"):
-    topic = os.environ["NTFY_TOPIC"]
-    req = urllib.request.Request(
-        f"https://ntfy.sh/{topic}",
-        method="POST",
-        data=message.encode("utf-8"),
-        headers={"Title": title, "Tags": tags, "Priority": priority},
-    )
+def _post(url, data, headers=None):
+    req = urllib.request.Request(url, method="POST", data=data, headers=headers or {})
     with urllib.request.urlopen(req, timeout=30) as r:
         r.read()
+
+
+def push(title, message, tags="alarm_clock", priority="high"):
+    """Send to every notification service that has its secrets set."""
+    emoji = {"alarm_clock": "⏰", "clipboard": "📋", "white_check_mark": "✅"}.get(tags, "")
+    full_title = f"{emoji} {title}".strip()
+    sent_any, errors = False, []
+    env = os.environ.get
+
+    def attempt(name, fn):
+        nonlocal sent_any
+        try:
+            fn()
+            sent_any = True
+        except Exception as e:  # keep going so one broken service doesn't block others
+            errors.append(f"{name}: {e}")
+
+    if env("BARK_KEY"):
+        # Bark (iOS): free, direct Apple push. BARK_KEY = your device key, or the full
+        # https://api.day.app/<key> URL shown in the Bark app.
+        k = env("BARK_KEY").strip().rstrip("/")
+        url = k if k.startswith("http") else f"https://api.day.app/{k}"
+        attempt("Bark", lambda: _post(url, urllib.parse.urlencode({
+            "title": full_title,
+            "body": message,
+            "group": "Deadlines",
+            # time-sensitive alerts break through Focus; the daily summary stays normal
+            "level": "timeSensitive" if priority == "high" else "active",
+            "sound": env("BARK_SOUND", "minuet"),
+            "url": env("TAP_URL", "https://www.notion.so/7bf663714dd4832d9b1c019a6d1f0a93"),
+        }).encode(), {"Content-Type": "application/x-www-form-urlencoded"}))
+
+    if env("PUSHOVER_USER") and env("PUSHOVER_TOKEN"):
+        attempt("Pushover", lambda: _post(
+            "https://api.pushover.net/1/messages.json",
+            urllib.parse.urlencode({
+                "token": env("PUSHOVER_TOKEN"), "user": env("PUSHOVER_USER"),
+                "title": full_title, "message": message,
+                "priority": "1" if priority == "high" else "0",
+            }).encode()))
+
+    if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID"):
+        esc = lambda t: t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        attempt("Telegram", lambda: _post(
+            f"https://api.telegram.org/bot{env('TELEGRAM_BOT_TOKEN')}/sendMessage",
+            json.dumps({"chat_id": env("TELEGRAM_CHAT_ID"), "parse_mode": "HTML",
+                        "text": f"<b>{esc(full_title)}</b>\n{esc(message)}"}).encode(),
+            {"Content-Type": "application/json"}))
+
+    if env("DISCORD_WEBHOOK_URL"):
+        attempt("Discord", lambda: _post(
+            env("DISCORD_WEBHOOK_URL"),
+            json.dumps({"content": f"**{full_title}**\n{message}"}).encode(),
+            {"Content-Type": "application/json", "User-Agent": "notion-deadline-alerts"}))
+
+    if env("NTFY_TOPIC"):
+        attempt("ntfy", lambda: _post(
+            f"https://ntfy.sh/{env('NTFY_TOPIC')}", message.encode("utf-8"),
+            {"Title": title, "Tags": tags, "Priority": priority}))
+
+    for e in errors:
+        print("Notification error ->", e)
+    if not sent_any:
+        sys.exit("No notification was delivered (check your notification secrets).")
 
 
 def fmt(due):
