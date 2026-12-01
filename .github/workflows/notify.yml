@@ -8,7 +8,7 @@ on:
       test:
         description: "Send a test notification"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write   # lets the job save state.json so each item is notified once
