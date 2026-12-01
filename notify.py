@@ -12,7 +12,7 @@ Environment variables (set as GitHub Actions secrets):
   NOTION_TOKEN        Notion connection API token
   NOTION_DATABASE_ID  ID of the "Weekly To-Do" database
 Notifications go to every service whose secrets are set (set at least one):
-  BARK_KEY                              Bark app (iPhone)
+  BARK_KEY                              Bark app key(s), comma-separated (iPhone, Mac)
   PUSHOVER_USER + PUSHOVER_TOKEN        Pushover app
   TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID Telegram bot
   DISCORD_WEBHOOK_URL                   Discord channel webhook
@@ -193,19 +193,19 @@ def push(title, message, tags="alarm_clock", priority="high"):
             errors.append(f"{name}: {e}")
 
     if env("BARK_KEY"):
-        # Bark (iOS): free, direct Apple push. BARK_KEY = your device key, or the full
-        # https://api.day.app/<key> URL shown in the Bark app.
-        k = env("BARK_KEY").strip().rstrip("/")
-        url = k if k.startswith("http") else f"https://api.day.app/{k}"
-        attempt("Bark", lambda: _post(url, urllib.parse.urlencode({
-            "title": full_title,
-            "body": message,
-            "group": "Deadlines",
-            # time-sensitive alerts break through Focus; the daily summary stays normal
-            "level": "timeSensitive" if priority == "high" else "active",
-            "sound": env("BARK_SOUND", "minuet"),
-            "url": env("TAP_URL", "https://www.notion.so/7bf663714dd4832d9b1c019a6d1f0a93"),
-        }).encode(), {"Content-Type": "application/x-www-form-urlencoded"}))
+        # Bark: free, direct Apple push. BARK_KEY = one or more device keys (or full
+        # https://api.day.app/<key> URLs), separated by commas, e.g. "iPhoneKey,MacKey".
+        for i, k in enumerate(x.strip().rstrip("/") for x in env("BARK_KEY").split(",") if x.strip()):
+            url = k if k.startswith("http") else f"https://api.day.app/{k}"
+            attempt(f"Bark #{i + 1}", lambda url=url: _post(url, urllib.parse.urlencode({
+                "title": full_title,
+                "body": message,
+                "group": "Deadlines",
+                # time-sensitive alerts break through Focus; the daily summary stays normal
+                "level": "timeSensitive" if priority == "high" else "active",
+                "sound": env("BARK_SOUND", "minuet"),
+                "url": env("TAP_URL", "https://www.notion.so/7bf663714dd4832d9b1c019a6d1f0a93"),
+            }).encode(), {"Content-Type": "application/x-www-form-urlencoded"}))
 
     if env("PUSHOVER_USER") and env("PUSHOVER_TOKEN"):
         attempt("Pushover", lambda: _post(
