@@ -203,7 +203,6 @@ def push(title, message, tags="alarm_clock", priority="high"):
                 "group": "Deadlines",
                 # time-sensitive alerts break through Focus; the daily summary stays normal
                 "level": "timeSensitive" if priority == "high" else "active",
-                "sound": env("BARK_SOUND", "minuet"),
                 "url": env("TAP_URL", "https://www.notion.so/7bf663714dd4832d9b1c019a6d1f0a93"),
             }).encode(), {"Content-Type": "application/x-www-form-urlencoded"}))
 
